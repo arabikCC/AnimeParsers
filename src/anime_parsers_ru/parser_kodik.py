@@ -607,18 +607,14 @@ class KodikParser:
         
         soup = Soup(data, 'lxml') if self.USE_LXML else Soup(data, 'html.parser')
 
-        if soup.find("div", {"class": "promo-error"}):
-            msg = m.text if (m := soup.find("div", {"class": "message"})) else None
-            err_code = m.text if (m := soup.find("div", {"class": "error-code"})) else None
-            if msg == "Видео запрещено к просмотру в данной стране":
-                raise errors.ContentBlocked(f"Произошла ошибка. Ожидался плеер, получено сообщение об ошибке: \"{msg}\". Код ошибки: \"{err_code}\". Проверьте что запрос выполняется из страны в которой плеер работает.")
-            else:
-                raise errors.UnexpectedBehavior(f"Произошла ошибка. Ожидался плеер, получено сообщение об ошибке: \"{msg}\". Код ошибки: \"{err_code}\".")
+        self._check_promo_error(data, soup)
         if self._is_serial(embed_link):
-            series_count = len(soup.find("div", {"class": "serial-series-box"}).find("select").find_all("option"))
+            series_box = soup.find("div", {"class": "serial-series-box"})
+            series_select = series_box.find("select") if series_box is not None else None
+            series_count = len(series_select.find_all("option")) if series_select is not None else 0
             try:
                 translations_div = soup.find("div", {"class": "serial-translations-box"}).find("select").find_all("option")
-            except:
+            except AttributeError:
                 translations_div = None
             return {
                 'series_count': series_count,
@@ -636,6 +632,99 @@ class KodikParser:
             }
         else:
             raise errors.UnexpectedBehavior('Ссылка на данные не была распознана как ссылка на сериал или фильм')
+
+    @staticmethod
+    def _check_promo_error(html: str, soup: Soup) -> None:
+        if "promo-error" not in html:
+            return
+        if soup.find("div", {"class": "promo-error"}):
+            msg = m.text if (m := soup.find("div", {"class": "message"})) else None
+            err_code = m.text if (m := soup.find("div", {"class": "error-code"})) else None
+            if msg == "Видео запрещено к просмотру в данной стране":
+                raise errors.ContentBlocked(f"Произошла ошибка. Ожидался плеер, получено сообщение об ошибке: \"{msg}\". Код ошибки: \"{err_code}\". Проверьте что запрос выполняется из страны в которой плеер работает.")
+            raise errors.UnexpectedBehavior(f"Произошла ошибка. Ожидался плеер, получено сообщение об ошибке: \"{msg}\". Код ошибки: \"{err_code}\".")
+
+    @staticmethod
+    def _extract_url_params(html: str) -> dict:
+        idx = html.find("urlParams")
+        if idx == -1:
+            raise errors.UnexpectedBehavior("На странице плеера Kodik не найден блок urlParams")
+        tail = html[idx + 13 :]
+        semi = tail.find(";")
+        if semi <= 0:
+            raise errors.UnexpectedBehavior("Не удалось разобрать блок urlParams на странице плеера Kodik")
+        try:
+            return json.loads(tail[: semi - 1])
+        except Exception as ex:
+            raise errors.UnexpectedBehavior(f"Ошибка парсинга urlParams: {ex}") from ex
+
+    @staticmethod
+    def _find_translation_media(soup: Soup, box_class: str, translation_id: str) -> tuple[str | None, str | None, bool]:
+        box = soup.find("div", {"class": box_class})
+        container = box.find("select") if box is not None else None
+        if container is None:
+            return None, None, False
+        for translation in container.find_all("option"):
+            ids = translation.get_attribute_list("data-id")
+            if ids and ids[0] == translation_id:
+                hashes = translation.get_attribute_list("data-media-hash")
+                media_ids = translation.get_attribute_list("data-media-id")
+                return (
+                    media_ids[0] if media_ids else None,
+                    hashes[0] if hashes else None,
+                    True,
+                )
+        return None, None, True
+
+    def _resolve_target_url(self, link: str, soup: Soup, seria_num: int, translation_id: str) -> str | None:
+        """
+        Определяет URL конкретной серии/озвучки на основе embed link и его HTML.
+        Возвращает None, если исходная страница уже соответствует запросу.
+        """
+        if self._is_serial(link):
+            if translation_id != "0":
+                media_id, media_hash, has_box = KodikParser._find_translation_media(
+                    soup, "serial-translations-box", translation_id
+                )
+                if has_box:
+                    if not media_id or not media_hash:
+                        raise errors.NoResults(
+                            f'Озвучка с id "{translation_id}" не найдена для сериала'
+                        )
+                    return (
+                        f"https://{self.player_domain}/serial/{media_id}/{media_hash}/720p"
+                        f"?min_age=16&first_url=false&season=1&episode={seria_num}"
+                    )
+            # Единственная озвучка (нет serial-translations-box) или translation_id == "0":
+            # запрашиваем нужную серию напрямую по embed link
+            if seria_num != 0:
+                sep = "&" if "?" in link else "?"
+                return f"{link}{sep}min_age=16&first_url=false&season=1&episode={seria_num}"
+            series_box = soup.find("div", {"class": "serial-series-box"})
+            series_select = series_box.find("select") if series_box is not None else None
+            if series_select is not None and series_select.find("option", {"value": "0"}) is not None:
+                sep = "&" if "?" in link else "?"
+                return f"{link}{sep}min_age=16&first_url=false&season=1&episode=0"
+            return None
+
+        if self._is_video(link):
+            if translation_id != "0":
+                media_id, media_hash, has_box = KodikParser._find_translation_media(
+                    soup, "movie-translations-box", translation_id
+                )
+                if has_box:
+                    if not media_id or not media_hash:
+                        raise errors.NoResults(
+                            f'Озвучка с id "{translation_id}" не найдена для фильма'
+                        )
+                    return (
+                        f"https://{self.player_domain}/video/{media_id}/{media_hash}/720p"
+                        f"?min_age=16&first_url=false&season=1&episode=0"
+                    )
+            # Фильм с одной озвучкой (нет movie-translations-box) или translation_id == "0"
+            return None
+
+        return None
     
     def _is_serial(self, iframe_url: str) -> bool:
         return "/serial/" in iframe_url
@@ -728,49 +817,19 @@ class KodikParser:
                 self._cached_iframe_html[link] = data
 
         soup = Soup(data, "lxml") if self.USE_LXML else Soup(data, "html.parser")
-        urlParams = data[data.find("urlParams") + 13 :]
-        urlParams = json.loads(urlParams[: urlParams.find(";") - 1])
-        if (translation_id != "0" and (seria_num != 0 or (seria_num == 0 and self._is_serial(link)))):  # Обычный сериал с известной озвучкой на более чем 1 серию
-            container = soup.find("div", {"class": "serial-translations-box"}).find(
-                "select"
-            )
-            media_hash = None
-            media_id = None
-            for translation in container.find_all("option"):
-                if translation.get_attribute_list("data-id")[0] == translation_id:
-                    media_hash = translation.get_attribute_list("data-media-hash")[0]
-                    media_id = translation.get_attribute_list("data-media-id")[0]
-                    break
-            url = f"https://{self.player_domain}/serial/{media_id}/{media_hash}/720p?min_age=16&first_url=false&season=1&episode={seria_num}"
-            data = self._get(url)
-            if data.status_code != 200:
-                raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{data.status_code}"')
+        self._check_promo_error(data, soup)
+        urlParams = self._extract_url_params(data)
+        target_url = self._resolve_target_url(link, soup, seria_num, translation_id)
+        if target_url is not None:
+            resp = self._get(target_url)
+            if resp.status_code != 200:
+                raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{resp.status_code}"')
             try:
-                data = data.text
-            except Exception as ex:
-                raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ текстового вида, при попытке получения произошла непредвиденная ошибка: {ex}")
-            
-            soup = Soup(data, "lxml") if self.USE_LXML else Soup(data, "html.parser")
-        elif (translation_id != "0" and seria_num == 0):  # Фильм/одна серия с несколькими переводами
-            container = soup.find("div", {"class": "movie-translations-box"}).find(
-                "select"
-            )
-            media_hash = None
-            media_id = None
-            for translation in container.find_all("option"):
-                if translation.get_attribute_list("data-id")[0] == translation_id:
-                    media_hash = translation.get_attribute_list("data-media-hash")[0]
-                    media_id = translation.get_attribute_list("data-media-id")[0]
-                    break
-            url = f"https://{self.player_domain}/video/{media_id}/{media_hash}/720p?min_age=16&first_url=false&season=1&episode={seria_num}"
-            data = self._get(url)
-            if data.status_code != 200:
-                raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{data.status_code}"')
-            try:
-                data = data.text
+                data = resp.text
             except Exception as ex:
                 raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ текстового вида, при попытке получения произошла непредвиденная ошибка: {ex}")
             soup = Soup(data, "lxml") if self.USE_LXML else Soup(data, "html.parser")
+            self._check_promo_error(data, soup)
         script_url, video_type, video_hash, video_id = self._extract_video_info(data, soup)
 
         skip_segments = self._get_skip_segments(data)

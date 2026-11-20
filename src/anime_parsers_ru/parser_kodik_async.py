@@ -585,18 +585,14 @@ class KodikParserAsync:
             raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ текстового вида, при попытке получения произошла непредвиденная ошибка: {ex}")
         
         soup = Soup(data, 'lxml') if self.USE_LXML else Soup(data, 'html.parser')
-        if soup.find("div", {"class": "promo-error"}):
-            msg = m.text if (m := soup.find("div", {"class": "message"})) else None
-            err_code = m.text if (m := soup.find("div", {"class": "error-code"})) else None
-            if msg == "Видео запрещено к просмотру в данной стране":
-                raise errors.ContentBlocked(f"Произошла ошибка. Ожидался плеер, получено сообщение об ошибке: \"{msg}\". Код ошибки: \"{err_code}\". Проверьте что запрос выполняется из страны в которой плеер работает.")
-            else:
-                raise errors.UnexpectedBehavior(f"Произошла ошибка. Ожидался плеер, получено сообщение об ошибке: \"{msg}\". Код ошибки: \"{err_code}\".")
+        KodikParser._check_promo_error(data, soup)
         if self._is_serial(embed_link):
-            series_count = len(soup.find("div", {"class": "serial-series-box"}).find("select").find_all("option"))
+            series_box = soup.find("div", {"class": "serial-series-box"})
+            series_select = series_box.find("select") if series_box is not None else None
+            series_count = len(series_select.find_all("option")) if series_select is not None else 0
             try:
                 translations_div = soup.find("div", {"class": "serial-translations-box"}).find("select").find_all("option")
-            except:
+            except AttributeError:
                 translations_div = None
             return {
                 'series_count': series_count,
@@ -704,46 +700,19 @@ class KodikParserAsync:
                 self._cached_iframe_html[link] = data
         
         soup = Soup(data, 'lxml') if self.USE_LXML else Soup(data, 'html.parser')
-        urlParams = data[data.find('urlParams')+13:]
-        urlParams = json.loads(urlParams[:urlParams.find(';')-1])
-        if (translation_id != "0" and (seria_num != 0 or (seria_num == 0 and self._is_serial(link)))):  # Обычный сериал с известной озвучкой на более чем 1 серию
-            container = soup.find('div', {'class': 'serial-translations-box'}).find('select')
-            media_hash = None
-            media_id = None
-            for translation in container.find_all('option'):
-                if translation.get_attribute_list('data-id')[0] == translation_id:
-                    media_hash = translation.get_attribute_list('data-media-hash')[0]
-                    media_id = translation.get_attribute_list('data-media-id')[0]
-                    break
-            url = f'https://{self.player_domain}/serial/{media_id}/{media_hash}/720p?min_age=16&first_url=false&season=1&episode={seria_num}'
-            data = await self.requests.get(url)
-            if data.status_code != 200:
-                raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{data.status_code}"')
+        KodikParser._check_promo_error(data, soup)
+        urlParams = KodikParser._extract_url_params(data)
+        target_url = KodikParser._resolve_target_url(self, link, soup, seria_num, translation_id)
+        if target_url is not None:
+            resp = await self.requests.get(target_url)
+            if resp.status_code != 200:
+                raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{resp.status_code}"')
             try:
-                data = data.text
+                data = resp.text
             except Exception as ex:
                 raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ текстового вида, при попытке получения произошла непредвиденная ошибка: {ex}")
-            
             soup = Soup(data, 'lxml') if self.USE_LXML else Soup(data, 'html.parser')
-        elif translation_id != "0" and seria_num == 0:  # Фильм/одна серия с несколькими переводами
-            container = soup.find('div', {'class': 'movie-translations-box'}).find('select')
-            media_hash = None
-            media_id = None
-            for translation in container.find_all('option'):
-                if translation.get_attribute_list('data-id')[0] == translation_id:
-                    media_hash = translation.get_attribute_list('data-media-hash')[0]
-                    media_id = translation.get_attribute_list('data-media-id')[0]
-                    break
-            url = f'https://{self.player_domain}/video/{media_id}/{media_hash}/720p?min_age=16&first_url=false&season=1&episode={seria_num}'
-            data = await self.requests.get(url)
-            if data.status_code != 200:
-                raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{data.status_code}"')
-            try:
-                data = data.text
-            except Exception as ex:
-                raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ текстового вида, при попытке получения произошла непредвиденная ошибка: {ex}")
-            
-            soup = Soup(data, 'lxml') if self.USE_LXML else Soup(data, 'html.parser')
+            KodikParser._check_promo_error(data, soup)
         script_url, video_type, video_hash, video_id = self._extract_video_info(data, soup)
 
         skip_segments = self._get_skip_segments(data)
