@@ -788,7 +788,7 @@ class KodikParserAsync:
 
         # Если запрос не удался и мы использовали кэш — сбрасываем и пробуем заново
         if data.status_code != 200 and self.use_cache and script_url in self._cached_post_link:
-            del self._cached_post_link[script_url]
+            self._cached_post_link.pop(script_url, None)
             post_link = await self._get_post_link(script_url)
             data = await self.requests.post(f'https://{self.player_domain}{post_link}', data=params, headers=headers)
         try:

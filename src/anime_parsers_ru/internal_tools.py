@@ -43,6 +43,18 @@ class TTLCache:
         if len(self.cache) > self.maxsize:
             self.cache.popitem(last=False)
 
+    def __delitem__(self, key) -> None:
+        del self.cache[key]
+
+    def pop(self, key, default=None):
+        item = self.cache.pop(key, None)
+        if item is None:
+            return default
+        value, timestamp = item
+        if time.time() - timestamp > self.ttl:
+            return default
+        return value
+
     def get(self, key, default=None):
         try:
             return self[key]
