@@ -5,6 +5,7 @@ except ImportError:
     LXML_WORKS = False
 else:
     LXML_WORKS = True
+import asyncio
 import json
 import warnings
 from bs4 import BeautifulSoup as Soup
@@ -21,17 +22,17 @@ else:
 try:
     from . import errors # Импорт если библиотека установлена
     from .internal_tools import AsyncSession, TTLCache, KodikDomainManager
-    from .parser_kodik import KodikParser, PROXY_LINK_WARNING
+    from .parser_kodik import KodikParser, PROXY_LINK_WARNING, _RE_DIRECT_MEDIA, _RE_PLAYER_SCRIPT
 except ImportError:
     import errors # Импорт если библиотека не установлена и файл лежит локально
     from internal_tools import AsyncSession, TTLCache, KodikDomainManager
-    from parser_kodik import KodikParser, PROXY_LINK_WARNING
+    from parser_kodik import KodikParser, PROXY_LINK_WARNING, _RE_DIRECT_MEDIA, _RE_PLAYER_SCRIPT
 
 class KodikParserAsync:
     """
     Асинхронный парсер для плеера Kodik
     """
-    def __init__(self, token: str|None = None, use_lxml: bool = False, validate_token: bool = False, proxy: str|None = None, use_cache: bool = False, cache_ttl: int = 3600, cache_maxsize: int = 100) -> None:
+    def __init__(self, token: str|None = None, use_lxml: bool = False, validate_token: bool = False, proxy: str|None = None, use_cache: bool = False, cache_ttl: int = 3600, cache_maxsize: int = 100, timeout: float = 15.0) -> None:
         """
         :token: токен kodik для поиска по его базе. Если не указан будет произведена попытка автоматического получения токена
         :use_lxml: использовать lxml парсер (в некоторых случаях lxml может не работать)
@@ -40,6 +41,7 @@ class KodikParserAsync:
         :use_cache: кеширование результатов запросов (LRU + TTL)
         :cache_ttl: время жизни элемента в кэше в секундах (по умолчанию 3600)
         :cache_maxsize: максимальный размер кэша (по умолчанию 100)
+        :timeout: таймаут HTTP-запросов в секундах (по умолчанию 15.0)
         """
         if not ASYNC_WORKS:
             raise ImportError("Для использования данного класса требуется установка библиотек aiohttp и aiohttp-socks.")
@@ -47,19 +49,32 @@ class KodikParserAsync:
             token = KodikParserAsync.get_token_sync() # Попытка получения токена автоматически
         self.TOKEN = token
         self.proxy = proxy
+        self.timeout = timeout
         self.use_cache = use_cache
         if not LXML_WORKS and use_lxml:
             raise ImportWarning('Параметр use_lxml установлен в true, однако при попытке импорта lxml произошла ошибка')
         self.USE_LXML = use_lxml
-        self.requests = AsyncSession(proxy=proxy)
+        self.requests = AsyncSession(proxy=proxy, timeout=timeout)
         self.domain_manager = KodikDomainManager()
         self._crypt_step = None
+        self._search_fast_path_available = True
         self._cached_post_link = TTLCache(maxsize=cache_maxsize, ttl=cache_ttl) if use_cache else {}
         self._cached_link_to_info = TTLCache(maxsize=cache_maxsize, ttl=cache_ttl) if use_cache else {}
         self._cached_iframe_html = TTLCache(maxsize=cache_maxsize, ttl=cache_ttl) if use_cache else {}
+        self._cached_episodes = TTLCache(maxsize=cache_maxsize, ttl=cache_ttl) if use_cache else {}
         if validate_token:
             print("\n[KodikParserAsync] Внимание! Для автоматической валидации токена используйте синхронный вариант данного класса! "\
                   "Или вызовите функцию `await validate_token()` отдельно.")
+
+    async def close(self) -> None:
+        """Закрывает асинхронную HTTP-сессию"""
+        await self.requests.close()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
 
     async def api_request(self, endpoint: str, filters: dict = {}, parameters: dict = {}) -> dict:
         """
@@ -465,7 +480,7 @@ class KodikParserAsync:
         data = await self.get_info(id, id_type)
         return data['series_count']
 
-    async def get_embed_link(self, id: str, id_type: str, https: bool = True) -> str:
+    async def get_embed_link(self, id: str, id_type: str, https: bool = True, translation_id: str | None = None) -> str:
         """
         ### Для использования требуется токен kodik
         Получить ссылку на embed.
@@ -473,35 +488,19 @@ class KodikParserAsync:
         :id: id медиа
         :id_type: тип id (возможные: shikimori, kinopoisk, imdb, mdl, kodik, worldart_animation, worldart_cinema) (Для кодика нужно указывать в формате: serial-1234 / movie-1234)
         :https: устанавливает будет ли в полученной ссылке https:// или http:// (По умолчанию True)
+        :translation_id: опциональный id озвучки/субтитров для получения ссылки сразу на нужный перевод
 
         Пример возвращаемой embed ссылки: https://kodikplayer.com/serial/73959/68e2e57cb95f7fb93655637acaca26c2/720p
         """
         if self.TOKEN is None:
             raise errors.TokenError('Токен kodik не указан')
-            
-        cache_key = f"{id}_{id_type}_{https}"
+
+        tr_key = str(translation_id) if translation_id is not None and str(translation_id) not in ("", "0") and id_type != "kodik" else None
+        cache_key = f"{id}_{id_type}_{https}_{tr_key}" if tr_key else f"{id}_{id_type}_{https}"
         if self.use_cache and cache_key in self._cached_link_to_info:
             return self._cached_link_to_info[cache_key]
 
-        if id_type == "shikimori":
-            serv = f"https://kodik-api.com/get-player?title=Player&hasPlayer=false&url=https%3A%2F%2Fkodikdb.com%2Ffind-player%3FshikimoriID%3D{id}&token={self.TOKEN}&shikimoriID={id}"
-        elif id_type == "kinopoisk":
-            serv = f"https://kodik-api.com/get-player?title=Player&hasPlayer=false&url=https%3A%2F%2Fkodikdb.com%2Ffind-player%3FkinopoiskID%3D{id}&token={self.TOKEN}&kinopoiskID={id}"
-        elif id_type == "imdb":
-            if 'tt' in id:
-                serv = f"https://kodik-api.com/get-player?title=Player&hasPlayer=false&url=https%3A%2F%2Fkodikdb.com%2Ffind-player%imdbID%3D{id}&token={self.TOKEN}&imdbID={id}"
-            else:
-                serv = f"https://kodik-api.com/get-player?title=Player&hasPlayer=false&url=https%3A%2F%2Fkodikdb.com%2Ffind-player%imdbID%3Dtt{id}&token={self.TOKEN}&imdbID=tt{id}"
-        elif id_type == "mdl":
-            serv = f"https://kodik-api.com/get-player?title=Player&hasPlayer=false&url=https%3A%2F%2Fkodikdb.com%2Ffind-player%mdlID%3D{id}&token={self.TOKEN}&mdlID={id}"
-        elif id_type == "kodik":
-            serv = f"https://kodik-api.com/get-player?title=Player&hasPlayer=false&url=https%3A%2F%2Fkodikdb.com%2Ffind-player%ID%3D{id}&token={self.TOKEN}&ID={id}"
-        elif id_type == "worldart_animation":
-            serv = f"https://kodik-api.com/get-player?title=Player&hasPlayer=false&url=https%3A%2F%2Fkodikdb.com%2Ffind-player%worldart_animation_id%3D{id}&token={self.TOKEN}&worldart_animation_id={id}"
-        elif id_type == "worldart_cinema":
-            serv = f"https://kodik-api.com/get-player?title=Player&hasPlayer=false&url=https%3A%2F%2Fkodikdb.com%2Ffind-player%worldart_cinema_id%3D{id}&token={self.TOKEN}&worldart_cinema_id={id}"
-        else:
-            raise ValueError("Неизвестный тип id")
+        serv = KodikParser._build_get_player_url(self.TOKEN, id, id_type, tr_key)
         data = await self.requests.get(serv)
         try:
             data = data.json()
@@ -576,16 +575,26 @@ class KodikParserAsync:
         }
         """
         embed_link = self.normalize_player_url(embed_link)
-        data = await self.requests.get(embed_link)
-        try:
-            data = data.text
-        except Exception as ex:
-            if data.status_code != 200:
-                raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{data.status_code}"')
-            raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ текстового вида, при попытке получения произошла непредвиденная ошибка: {ex}")
-        
+        if self.use_cache and embed_link in self._cached_iframe_html:
+            data = self._cached_iframe_html[embed_link]
+        else:
+            resp = await self.requests.get(embed_link)
+            if resp.status_code != 200:
+                raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{resp.status_code}"')
+            try:
+                data = resp.text
+            except Exception as ex:
+                raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ текстового вида, при попытке получения произошла непредвиденная ошибка: {ex}")
+            if self.use_cache:
+                self._cached_iframe_html[embed_link] = data
+            if "urlParams" in data:
+                try:
+                    KodikParser._cache_url_params(self, KodikParser._extract_url_params(data))
+                except Exception:
+                    pass
+
         soup = Soup(data, 'lxml') if self.USE_LXML else Soup(data, 'html.parser')
-        KodikParser._check_promo_error(data, soup)
+        KodikParser._check_promo_error(data, soup, use_lxml=self.USE_LXML)
         if self._is_serial(embed_link):
             series_box = soup.find("div", {"class": "serial-series-box"})
             series_select = series_box.find("select") if series_box is not None else None
@@ -650,7 +659,134 @@ class KodikParserAsync:
 
 
 
-    async def get_link(self, id: str, id_type: str, seria_num: int, translation_id: str) -> tuple[str, int, dict]:
+    async def _fetch_html(self, url: str) -> str:
+        resp = await self.requests.get(url)
+        if resp.status_code != 200:
+            raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{resp.status_code}"')
+        try:
+            return resp.text
+        except Exception as ex:
+            raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ текстового вида, при попытке получения произошла непредвиденная ошибка: {ex}")
+
+    async def _resolve_media_via_search(self, id: str, id_type: str, seria_num: int, translation_id: str) -> tuple[str, str, str] | None:
+        if not self._search_fast_path_available:
+            return None
+        payload = KodikParser._build_search_episodes_payload(id, id_type, translation_id)
+        if payload is None:
+            return None
+        ep_cache_key = f"{id}_{id_type}_{translation_id}"
+        results = self._cached_episodes.get(ep_cache_key) if self.use_cache else None
+        if results is None:
+            try:
+                search_data = await self.api_request("search", payload)
+            except errors.TokenError:
+                self._search_fast_path_available = False
+                return None
+            except (errors.NoResults, errors.ServiceError):
+                return None
+            results = search_data.get("results") or []
+            if self.use_cache:
+                self._cached_episodes[ep_cache_key] = results
+        return KodikParser._extract_media_from_search_results(results, seria_num)
+
+    async def _resolve_direct_media_link(self, video_type: str, video_id: str, video_hash: str, include_skip_segments: bool = False) -> tuple[str, int, dict]:
+        direct_url = f"https://{self.player_domain}/{video_type}/{video_id}/{video_hash}/720p"
+        urlParams = KodikParser._get_cached_url_params(self)
+        used_cached_params = urlParams is not None
+        script_url = None
+        skip_segments: list[list[int]] = []
+
+        if include_skip_segments and urlParams is not None:
+            # Параллельно забираем легкий HTML (/seria/, ~21КБ) ради skip_segments и POST /ftor за 1 RTT!
+            html_res, ftor_res = await asyncio.gather(
+                self._fetch_html(direct_url),
+                self._get_link_with_data(video_type, video_hash, video_id, urlParams, None),
+                return_exceptions=True,
+            )
+            if isinstance(html_res, Exception):
+                raise html_res
+            KodikParser._check_promo_error(html_res, use_lxml=self.USE_LXML)
+            skip_segments = self._get_skip_segments(html_res)
+            fresh_params = None
+            if "urlParams" in html_res:
+                try:
+                    fresh_params = KodikParser._extract_url_params(html_res)
+                    KodikParser._cache_url_params(self, fresh_params)
+                except Exception:
+                    pass
+            if isinstance(ftor_res, Exception):
+                if isinstance(ftor_res, errors.ServiceError) and fresh_params is not None:
+                    m_script = _RE_PLAYER_SCRIPT.search(html_res)
+                    script_url = m_script.group(1) if m_script else None
+                    link_data, max_quality, tiles_config = await self._get_link_with_data(
+                        video_type, video_hash, video_id, fresh_params, script_url
+                    )
+                else:
+                    raise ftor_res
+            else:
+                link_data, max_quality, tiles_config = ftor_res
+        else:
+            if urlParams is None:
+                ep_html = await self._fetch_html(direct_url)
+                KodikParser._check_promo_error(ep_html, use_lxml=self.USE_LXML)
+                urlParams = KodikParser._extract_url_params(ep_html)
+                KodikParser._cache_url_params(self, urlParams)
+                m_script = _RE_PLAYER_SCRIPT.search(ep_html)
+                script_url = m_script.group(1) if m_script else None
+                if include_skip_segments:
+                    skip_segments = self._get_skip_segments(ep_html)
+            try:
+                link_data, max_quality, tiles_config = await self._get_link_with_data(video_type, video_hash, video_id, urlParams, script_url)
+            except errors.ServiceError:
+                if not used_cached_params:
+                    raise
+                KodikParser._invalidate_cached_url_params(self)
+                ep_html = await self._fetch_html(direct_url)
+                KodikParser._check_promo_error(ep_html, use_lxml=self.USE_LXML)
+                urlParams = KodikParser._extract_url_params(ep_html)
+                KodikParser._cache_url_params(self, urlParams)
+                m_script = _RE_PLAYER_SCRIPT.search(ep_html)
+                script_url = m_script.group(1) if m_script else None
+                if include_skip_segments:
+                    skip_segments = self._get_skip_segments(ep_html)
+                link_data, max_quality, tiles_config = await self._get_link_with_data(video_type, video_hash, video_id, urlParams, script_url)
+
+        download_url = str(link_data).replace("https:", "")
+        download_url = download_url[: download_url.rfind("/") + 1]
+        tiles_config["skip_segments"] = skip_segments
+        return download_url, max_quality, tiles_config
+
+    async def get_link_from_url(self, url: str, include_skip_segments: bool = False) -> tuple[str, int, dict]:
+        """
+        Асинхронно получает ссылку на видеопоток напрямую по ссылке Kodik (/seria/..., /video/... или /serial/...?episode=N),
+        например из результатов search() или KodikSearch().with_episodes().
+        Для ссылок /seria/ и /video/ при прогретом urlParams работает за 1 RTT (даже с include_skip_segments=True — запросы идут параллельно).
+        """
+        if not url or not isinstance(url, str):
+            raise ValueError('Для url ожидалась непустая строка')
+        norm_url = self.normalize_player_url(url)
+        if norm_url.startswith("//"):
+            norm_url = "https:" + norm_url
+        elif not norm_url.startswith(("http://", "https://")):
+            norm_url = f"https://{self.player_domain}/{norm_url.lstrip('/')}"
+
+        m = _RE_DIRECT_MEDIA.search(norm_url)
+        if m:
+            return await self._resolve_direct_media_link(m.group(1), m.group(2), m.group(3), include_skip_segments=include_skip_segments)
+
+        data = await self._fetch_html(norm_url)
+        KodikParser._check_promo_error(data, use_lxml=self.USE_LXML)
+        urlParams = KodikParser._extract_url_params(data)
+        KodikParser._cache_url_params(self, urlParams)
+        script_url, video_type, video_hash, video_id = self._extract_video_info(data)
+        skip_segments = self._get_skip_segments(data) if include_skip_segments else []
+        link_data, max_quality, tiles_config = await self._get_link_with_data(video_type, video_hash, video_id, urlParams, script_url)
+        download_url = str(link_data).replace("https:", "")
+        download_url = download_url[: download_url.rfind("/") + 1]
+        tiles_config["skip_segments"] = skip_segments
+        return download_url, max_quality, tiles_config
+
+    async def get_link(self, id: str, id_type: str, seria_num: int, translation_id: str, include_skip_segments: bool = True) -> tuple[str, int, dict]:
         """
         ### Для использования требуется токен kodik
         Возвращает ссылку на видео файл.
@@ -659,6 +795,8 @@ class KodikParserAsync:
         :id_type: тип id (возможные: shikimori, kinopoisk, imdb)
         :seria_num: номер серии (если фильм или одно видео, укажите 0, также 0 корректен если есть нулевой эпизод)
         :translation_id: id перевода (прим: Anilibria = 610, если неизвестно - 0)
+        :include_skip_segments: извлекать ли таймкоды пропуска опенинга/эндинга (по умолчанию True).
+            При False используется быстрый путь через /search + глобальный urlParams без скачивания HTML плеера.
 
         Возвращает ссылку в стиле:
         //cloud.solodcdn.com/useruploads/<uuid>/<hash>:<ts>/
@@ -682,40 +820,81 @@ class KodikParserAsync:
         elif type(translation_id) != str:
             raise ValueError(f'Для translation_id ожидался тип str, получен "{type(translation_id)}"')
 
-        link = await self.get_embed_link(id, id_type)
+        # Быстрый путь через /search?with_episodes=true (при include_skip_segments=False — 0 HTML;
+        # при include_skip_segments=True и прогретом urlParams — параллельный GET /seria/ + POST /ftor за 1 RTT!)
+        if not include_skip_segments or (self.use_cache and KodikParser._get_cached_url_params(self) is not None):
+            media = await self._resolve_media_via_search(id, id_type, seria_num, translation_id)
+            if media is not None:
+                return await self._resolve_direct_media_link(*media, include_skip_segments=include_skip_segments)
+
+        # Если уже есть закэшированный embed HTML (например, после get_info) — используем его без лишнего get-player
+        default_cache_key = f"{id}_{id_type}_True"
+        cached_default_link = self._cached_link_to_info.get(default_cache_key) if self.use_cache else None
+        has_cached_embed = bool(cached_default_link and cached_default_link in self._cached_iframe_html)
+
+        # Прямой get-player?translationID=... экономит 1 HTTP-запрос (не скачиваем HTML дефолтной озвучки)
+        if not has_cached_embed and translation_id != "0" and id_type != "kodik":
+            try:
+                direct_link = await self.get_embed_link(id, id_type, translation_id=translation_id)
+            except errors.NoResults:
+                direct_link = None
+            if direct_link is not None:
+                if self._is_serial(direct_link):
+                    if seria_num != 0:
+                        sep = "&" if "?" in direct_link else "?"
+                        target_url = f"{direct_link}{sep}min_age=16&first_url=false&season=1&episode={seria_num}"
+                        data = await self._fetch_html(target_url)
+                    else:
+                        data = await self._fetch_html(direct_link)
+                        if 'value="0"' in data or "value='0'" in data:
+                            soup_ep0 = Soup(data, "lxml") if self.USE_LXML else Soup(data, "html.parser")
+                            series_box = soup_ep0.find("div", {"class": "serial-series-box"})
+                            series_select = series_box.find("select") if series_box is not None else None
+                            if series_select is not None and series_select.find("option", {"value": "0"}) is not None:
+                                sep = "&" if "?" in direct_link else "?"
+                                data = await self._fetch_html(f"{direct_link}{sep}min_age=16&first_url=false&season=1&episode=0")
+                else:
+                    data = await self._fetch_html(direct_link)
+
+                KodikParser._check_promo_error(data, use_lxml=self.USE_LXML)
+                urlParams = KodikParser._extract_url_params(data)
+                KodikParser._cache_url_params(self, urlParams)
+                script_url, video_type, video_hash, video_id = self._extract_video_info(data)
+                skip_segments = self._get_skip_segments(data) if include_skip_segments else []
+                link_data, max_quality, tiles_config = await self._get_link_with_data(video_type, video_hash, video_id, urlParams, script_url)
+                download_url = str(link_data).replace("https:", "")
+                download_url = download_url[: download_url.rfind("/") + 1]
+                tiles_config["skip_segments"] = skip_segments
+                return download_url, max_quality, tiles_config
+
+        link = cached_default_link if has_cached_embed else await self.get_embed_link(id, id_type)
 
         if self.use_cache and link in self._cached_iframe_html:
             data = self._cached_iframe_html[link]
-
         else:
-            resp = await self.requests.get(link)
-            if resp.status_code != 200:
-                raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{resp.status_code}"')
-            try:
-                data = resp.text
-            except Exception as ex:
-                raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ текстового вида, при попытке получения произошла непредвиденная ошибка: {ex}")
-            
+            data = await self._fetch_html(link)
             if self.use_cache:
                 self._cached_iframe_html[link] = data
         
         soup = Soup(data, 'lxml') if self.USE_LXML else Soup(data, 'html.parser')
-        KodikParser._check_promo_error(data, soup)
+        KodikParser._check_promo_error(data, soup, use_lxml=self.USE_LXML)
         urlParams = KodikParser._extract_url_params(data)
+        KodikParser._cache_url_params(self, urlParams)
         target_url = KodikParser._resolve_target_url(self, link, soup, seria_num, translation_id)
+        target_soup = soup
         if target_url is not None:
-            resp = await self.requests.get(target_url)
-            if resp.status_code != 200:
-                raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{resp.status_code}"')
-            try:
-                data = resp.text
-            except Exception as ex:
-                raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ текстового вида, при попытке получения произошла непредвиденная ошибка: {ex}")
-            soup = Soup(data, 'lxml') if self.USE_LXML else Soup(data, 'html.parser')
-            KodikParser._check_promo_error(data, soup)
-        script_url, video_type, video_hash, video_id = self._extract_video_info(data, soup)
+            data = await self._fetch_html(target_url)
+            target_soup = None
+            KodikParser._check_promo_error(data, use_lxml=self.USE_LXML)
+            if "urlParams" in data:
+                try:
+                    urlParams = KodikParser._extract_url_params(data)
+                    KodikParser._cache_url_params(self, urlParams)
+                except Exception:
+                    pass
+        script_url, video_type, video_hash, video_id = self._extract_video_info(data, target_soup)
 
-        skip_segments = self._get_skip_segments(data)
+        skip_segments = self._get_skip_segments(data) if include_skip_segments else []
 
         link_data, max_quality, tiles_config = await self._get_link_with_data(video_type, video_hash, video_id, urlParams, script_url)
 
@@ -724,7 +903,7 @@ class KodikParserAsync:
         tiles_config["skip_segments"] = skip_segments
         return download_url, max_quality, tiles_config
 
-    def _extract_video_info(self, html: str, soup: Soup) -> tuple[str, str, str, str]:
+    def _extract_video_info(self, html: str, soup: Soup | None = None) -> tuple[str, str, str, str]:
         """
         Извлекает (script_url, video_type, video_hash, video_id) со страницы плеера.
         Логика общая с синхронным парсером: регулярки + fallback на BeautifulSoup.
@@ -762,7 +941,7 @@ class KodikParserAsync:
                 continue
 
         return segments
-    async def _get_link_with_data(self, video_type: str, video_hash: str, video_id: str, urlParams: dict, script_url: str):
+    async def _get_link_with_data(self, video_type: str, video_hash: str, video_id: str, urlParams: dict, script_url: str | None = None):
         params={
             "hash": video_hash,
             "id": video_id,
@@ -781,47 +960,54 @@ class KodikParserAsync:
             "Content-Type": "application/x-www-form-urlencoded"
         }
 
-        post_link = await self._get_post_link(script_url)
-        target_url = f'https://{self.player_domain}{post_link}'
+        # Оптимистично используем известный роут ('/ftor') без скачивания JS; при ошибке — fallback на script_url
+        post_link = None
+        used_optimistic = False
+        if script_url:
+            if self.use_cache and script_url in self._cached_post_link:
+                post_link = self._cached_post_link[script_url]
+            elif script_url in KodikParser._shared_post_links:
+                post_link = KodikParser._shared_post_links[script_url]
+        if not post_link:
+            post_link = KodikParser._DEFAULT_POST_LINK
+            used_optimistic = True
 
-        data = await self.requests.post(target_url, data=params, headers=headers)
+        resp = await self.requests.post(f'https://{self.player_domain}{post_link}', data=params, headers=headers)
+        data = None
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+            except Exception:
+                data = None
 
-        # Если запрос не удался и мы использовали кэш — сбрасываем и пробуем заново
-        if data.status_code != 200 and self.use_cache and script_url in self._cached_post_link:
-            self._cached_post_link.pop(script_url, None)
-            post_link = await self._get_post_link(script_url)
-            data = await self.requests.post(f'https://{self.player_domain}{post_link}', data=params, headers=headers)
-        try:
-            data = data.json()
-        except Exception as ex:
-            if data.status_code != 200:
-                raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{data.status_code}"')
-            raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ json, при попытке получения произошла непредвиденная ошибка: {ex}")
-        
-        if 'error' in data.keys() and data['error'] == 'Отсутствует или неверный токен':
-            raise errors.TokenError('Отсутствует или неверный токен')
-        elif 'error' in data.keys():
-            raise errors.ServiceError(f"Произошла ошибка при запросе. Ошибка: {data['error']}")
-        
-        data_url = data["links"]["360"][0]["src"]
-        url = data_url if "mp4:hls:manifest" in data_url else self._convert(data_url)
-        
-        if "/s/m/" in url:
-            warnings.warn(PROXY_LINK_WARNING, stacklevel=3)
+        if data is None and script_url:
+            if self.use_cache:
+                self._cached_post_link.pop(script_url, None)
+            KodikParser._shared_post_links.pop(script_url, None)
+            fresh_post_link = await self._get_post_link(script_url, force_refresh=True)
+            if fresh_post_link != post_link:
+                resp = await self.requests.post(f'https://{self.player_domain}{fresh_post_link}', data=params, headers=headers)
+                try:
+                    data = resp.json()
+                except Exception as ex:
+                    if resp.status_code != 200:
+                        raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{resp.status_code}"')
+                    raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ json, при попытке получения произошла непредвиденная ошибка: {ex}")
 
-        max_quality = max([int(x) for x in data["links"].keys()])
+        if data is None:
+            if resp.status_code != 200:
+                raise errors.ServiceError(f'Произошла ошибка при запросе. Ожидался код "200", получен: "{resp.status_code}"')
+            try:
+                data = resp.json()
+            except Exception as ex:
+                raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ json, при попытке получения произошла непредвиденная ошибка: {ex}")
 
-        tiles_config = {"error": "Tiles not available for this video"}
-        if "tiles" in data:
-            tiles_data = data["tiles"]
-            # Заменяем {index} на %04d чтобы ссылка сразу подходила для большинства плееров (напр. plyr)
-            url_pattern = tiles_data.get("pattern", "").replace("{index}", "%04d")
-            tiles_config = {
-                "url": url_pattern,
-                "json": tiles_data
-            }
+        if used_optimistic and script_url:
+            KodikParser._shared_post_links[script_url] = post_link
+            if self.use_cache:
+                self._cached_post_link[script_url] = post_link
 
-        return url, max_quality, tiles_config
+        return KodikParser._parse_ftor_response(self, data)
 
     async def get_m3u8_playlist_link(self, id: str, id_type: str, seria_num: int, translation_id: str, quality: int = 720) -> str:
         """
@@ -834,7 +1020,7 @@ class KodikParserAsync:
         :translation_id: id перевода (прим: Anilibria = 610, если неизвестно - 0)
         :quality: Желаемое качество (360, 480, 720). Если указанное качество будет больше, чем максимально доступное, вернется ссылка с максимально доступным качеством. По умолчанию: 720
         """
-        link_data = await self.get_link(id, id_type, seria_num, translation_id)
+        link_data = await self.get_link(id, id_type, seria_num, translation_id, include_skip_segments=False)
         selected_quality = str(min(quality, link_data[1]) if quality in [360, 480, 720] else link_data[1])
         return "https:"+link_data[0]+selected_quality+".mp4:hls:manifest.m3u8"
     
@@ -861,7 +1047,7 @@ class KodikParserAsync:
         :translation_id: id перевода (прим: Anilibria = 610, если неизвестно - 0)
         :quality: Желаемое качество (360, 480, 720). Если указанное качество будет больше, чем максимально доступное, вернется содержимое файла с максимально доступным качеством. По умолчанию: 720
         """
-        link_data = await self.get_link(id, id_type, seria_num, translation_id)
+        link_data = await self.get_link(id, id_type, seria_num, translation_id, include_skip_segments=False)
         selected_quality = str(min(quality, link_data[1]) if quality in [360, 480, 720] else link_data[1])
         
         link = "https:"+link_data[0]+selected_quality+".mp4:hls:manifest.m3u8"
@@ -915,9 +1101,12 @@ class KodikParserAsync:
         else:
             raise errors.DecryptionFailure
 
-    async def _get_post_link(self, script_url: str):
-        if self.use_cache and script_url in self._cached_post_link:
-            return self._cached_post_link[script_url]
+    async def _get_post_link(self, script_url: str, force_refresh: bool = False):
+        if not force_refresh:
+            if self.use_cache and script_url in self._cached_post_link:
+                return self._cached_post_link[script_url]
+            if script_url in KodikParser._shared_post_links:
+                return KodikParser._shared_post_links[script_url]
 
         req_url = f'https://{self.player_domain}{script_url}' if not script_url.startswith(("http://", "https://")) else script_url
         req_url = self.normalize_player_url(req_url)
@@ -928,9 +1117,10 @@ class KodikParserAsync:
             data = data.text
         except Exception as ex:
             raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ текстового вида, при попытке получения произошла непредвиденная ошибка: {ex}")
-        
-        url = data[data.find("$.ajax")+30:data.find("cache:!1")-3]
-        result = b64decode(url.encode()).decode()
+
+        result = KodikParser._parse_post_link_from_js(data)
+        KodikParser._DEFAULT_POST_LINK = result
+        KodikParser._shared_post_links[script_url] = result
         if self.use_cache:
             self._cached_post_link[script_url] = result
         return result
@@ -992,47 +1182,50 @@ class KodikParserAsync:
             p2 = p2.decode('utf-8')
             return p2+p1
 
-        data = requests.get("https://raw.githubusercontent.com/YaNesyTortiK/AnimeParsers/refs/heads/main/kdk_tokns/tokens.json")
-        __gh_tokens = json.loads(data.text)
-
         _tmp_parser = KodikParserAsync(token="", validate_token=False)
+        try:
+            data = await req.get("https://raw.githubusercontent.com/YaNesyTortiK/AnimeParsers/refs/heads/main/kdk_tokns/tokens.json")
+            __gh_tokens = json.loads(data.text)
 
-        # Проверка stable
-        for token in __gh_tokens['stable']:
-            _tmp_parser.TOKEN = decrypt_token(token["tokn"])
-            try:
-                if await _tmp_parser.validate_token(print_info=False):
-                    return _tmp_parser.TOKEN
-            except errors.TokenError:
-                pass
-            await req.sleep(2)
-        
-        # Проверка unstable
-        for token in __gh_tokens['unstable']:
-            _tmp_parser.TOKEN = decrypt_token(token["tokn"])
-            try:
-                if await _tmp_parser.validate_token(print_info=False):
-                    return _tmp_parser.TOKEN
-            except errors.TokenError:
-                pass
-            await req.sleep(2) # Задержка между проверками
-
-        # legacy проверять не имеет смысла, т.к. там все равно не пройдет валидация
-        if len(__gh_tokens['legacy']) == 0:
+            # Проверка stable
+            for token in __gh_tokens['stable']:
+                _tmp_parser.TOKEN = decrypt_token(token["tokn"])
+                try:
+                    if await _tmp_parser.validate_token(print_info=False):
+                        return _tmp_parser.TOKEN
+                except errors.TokenError:
+                    pass
+                await req.sleep(2)
             
-            # Получение токена который не работает для поиска и списков
-            try:
-                script_url = 'https://kodik-add.com/add-players.min.js?v=2'
-                data = (await req.get(script_url)).text
-            except Exception as ex:
-                raise errors.ServiceError(f"\n\n!!! Невозможно получить токен из файлов кодика. Возможно проблема в сертификатах сервера. Воспользуйтесь синхронным вариантом функции.\nException: {ex}")
-            token = data[data.find('token=')+7:]
-            token = token[:token.find('"')]
-            print("[KodikParser] No fully working tokens were found! Using legacy token with restrictions to api functions!")
-            return token
-        else:
-            print("[KodikParser] No fully working tokens were found! Using legacy token with restrictions to api functions!")
-            return decrypt_token(__gh_tokens['legacy'][0]["tokn"])
+            # Проверка unstable
+            for token in __gh_tokens['unstable']:
+                _tmp_parser.TOKEN = decrypt_token(token["tokn"])
+                try:
+                    if await _tmp_parser.validate_token(print_info=False):
+                        return _tmp_parser.TOKEN
+                except errors.TokenError:
+                    pass
+                await req.sleep(2) # Задержка между проверками
+
+            # legacy проверять не имеет смысла, т.к. там все равно не пройдет валидация
+            if len(__gh_tokens['legacy']) == 0:
+                
+                # Получение токена который не работает для поиска и списков
+                try:
+                    script_url = 'https://kodik-add.com/add-players.min.js?v=2'
+                    data = (await req.get(script_url)).text
+                except Exception as ex:
+                    raise errors.ServiceError(f"\n\n!!! Невозможно получить токен из файлов кодика. Возможно проблема в сертификатах сервера. Воспользуйтесь синхронным вариантом функции.\nException: {ex}")
+                token = data[data.find('token=')+7:]
+                token = token[:token.find('"')]
+                print("[KodikParser] No fully working tokens were found! Using legacy token with restrictions to api functions!")
+                return token
+            else:
+                print("[KodikParser] No fully working tokens were found! Using legacy token with restrictions to api functions!")
+                return decrypt_token(__gh_tokens['legacy'][0]["tokn"])
+        finally:
+            await req.close()
+            await _tmp_parser.close()
 
     @staticmethod
     def get_token_sync() -> str:
@@ -1062,16 +1255,15 @@ class KodikParserAsync:
                 (("get_info", "get_link"), lambda: self.get_embed_link("53446", "shikimori")),
                 (("get_list",), lambda: self.get_list(limit_per_page=1, pages_to_parse=1, include_material_data=False)),
             ]
-            for func_names, check in checks:
-                try:
-                    await check()
-                except errors.TokenError:
+            results = await asyncio.gather(*(check() for _, check in checks), return_exceptions=True)
+            for (func_names, _), outcome in zip(checks, results):
+                if isinstance(outcome, errors.TokenError):
                     if print_info:
                         for name in func_names:
                             print(f"[Token validation] Токен неверен для функции {name}")
                     res = False
-                except Exception as ex:
-                    raise errors.UnexpectedBehavior(f"[Token validation] Произошла непредвиденная ошибка при валидации токена: {ex}")
+                elif isinstance(outcome, Exception):
+                    raise errors.UnexpectedBehavior(f"[Token validation] Произошла непредвиденная ошибка при валидации токена: {outcome}")
             return res
         else:
             raise errors.TokenError(f"Для валидации токена он должен быть указан при инициализации или получен автоматически. Текущий токен: {self.TOKEN}")

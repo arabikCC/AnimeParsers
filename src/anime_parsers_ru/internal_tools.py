@@ -7,6 +7,7 @@ else:
     CAN_WORK = True
 
 import json
+import threading
 import time
 from collections import OrderedDict
 
@@ -83,23 +84,28 @@ class AsyncSession:
     """
     Класс-обертка для удобства использования асинхронных запросов
     """
-    def __init__(self, proxy=None) -> None:
+    def __init__(self, proxy=None, timeout: float = 15.0) -> None:
         if not CAN_WORK:
             raise ImportError("Невозможно получить доступ к библиотекам \"aiohttp\" и/или \"asyncio\". Проверьте правильность установки библиотеки.")
         self.proxy = proxy
+        self.timeout = timeout
         self._session = None
+        self._loop = None
 
     async def _get_session(self):
-        if self._session is None:
+        running_loop = asyncio.get_running_loop()
+        if self._session is None or self._session.closed or self._loop is not running_loop:
+            client_timeout = aiohttp.ClientTimeout(total=self.timeout) if self.timeout is not None else None
             if self.proxy and self.proxy.startswith('socks'):
                 try:
                     from aiohttp_socks import ProxyConnector
                 except ImportError:
                     raise ImportError("Для работы с proxy-серверами SOCKS требуется библиотека 'aiohttp_socks'. Установите ее с помощью 'pip install aiohttp_socks'")
                 connector = ProxyConnector.from_url(self.proxy)
-                self._session = aiohttp.ClientSession(connector=connector)
+                self._session = aiohttp.ClientSession(connector=connector, timeout=client_timeout)
             else:
-                self._session = aiohttp.ClientSession()
+                self._session = aiohttp.ClientSession(timeout=client_timeout)
+            self._loop = running_loop
         return self._session
 
     async def _request(self, method: str, url: str, **kwargs) -> Response:
@@ -114,6 +120,14 @@ class AsyncSession:
     async def close(self):
         if self._session and not self._session.closed:
             await self._session.close()
+        self._session = None
+        self._loop = None
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
 
     async def get(self, url: str, **kwargs) -> Response:
         return await self._request('get', url, **kwargs)
@@ -121,6 +135,7 @@ class AsyncSession:
     async def post(self, url: str, **kwargs) -> Response:
         return await self._request('post', url, **kwargs)
     
+    @staticmethod
     async def sleep(time: float): # Чтобы потом не импортировать asyncio отдельно
         await asyncio.sleep(time)
 
@@ -154,6 +169,8 @@ class KodikDomainManager:
             cls._instance._player_domain = cls.DEFAULT_PLAYER_DOMAIN
             cls._instance._last_update = 0
             cls._instance._update_interval = 1800  # 30 минут
+            cls._instance._bg_lock = threading.Lock()
+            cls._instance._bg_running = False
         return cls._instance
 
     def normalize_url(self, url: str) -> str:
@@ -181,6 +198,25 @@ class KodikDomainManager:
         """Возвращает текущий актуальный домен плеера (например, 'kodikplayer.com')"""
         return self._player_domain
 
+    def update_in_background(self, proxies=None) -> None:
+        """Неблокирующее фоновое обновление зеркал в daemon-потоке"""
+        now = time.time()
+        if now - self._last_update < self._update_interval:
+            return
+        with self._bg_lock:
+            if self._bg_running or time.time() - self._last_update < self._update_interval:
+                return
+            self._bg_running = True
+
+        def _worker():
+            try:
+                self.update_sync(proxies=proxies)
+            finally:
+                with self._bg_lock:
+                    self._bg_running = False
+
+        threading.Thread(target=_worker, name="kodik-domain-updater", daemon=True).start()
+
     def update_sync(self, proxies=None) -> bool:
         """Синхронное обновление списка зеркал от официального сервиса Kodik"""
         now = time.time()
@@ -197,8 +233,10 @@ class KodikDomainManager:
                 from_list = data.get("replace", {}).get("from", [])
                 to_list = data.get("replace", {}).get("to", [])
                 if from_list and to_list and len(from_list) == len(to_list):
+                    updated = self._replacements.copy()
                     for f, t in zip(from_list, to_list):
-                        self._replacements[f] = t
+                        updated[f] = t
+                    self._replacements = updated
                     if to_list:
                         clean = to_list[0].strip("/").split("/")[0]
                         if clean:
@@ -230,8 +268,10 @@ class KodikDomainManager:
                 from_list = data.get("replace", {}).get("from", [])
                 to_list = data.get("replace", {}).get("to", [])
                 if from_list and to_list and len(from_list) == len(to_list):
+                    updated = self._replacements.copy()
                     for f, t in zip(from_list, to_list):
-                        self._replacements[f] = t
+                        updated[f] = t
+                    self._replacements = updated
                     if to_list:
                         clean = to_list[0].strip("/").split("/")[0]
                         if clean:

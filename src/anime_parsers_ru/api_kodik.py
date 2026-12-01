@@ -19,9 +19,27 @@ except ImportError:
     async_available = False
 
 import requests
+import weakref
 
-# Общая сессия для запросов к API: переиспользует TCP/TLS соединения (keep-alive)
+# Общая синхронная сессия для запросов к API: переиспользует TCP/TLS соединения (keep-alive)
 _SESSION = requests.Session()
+_DEFAULT_TIMEOUT = 15.0
+# Пул асинхронных сессий по event loop и proxy: убирает пересоздание TLS и утечку сокетов
+_ASYNC_SESSIONS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _get_async_session(proxy: str | None) -> "AsyncSession":
+    import asyncio
+    loop = asyncio.get_running_loop()
+    loop_sessions = _ASYNC_SESSIONS.get(loop)
+    if loop_sessions is None:
+        loop_sessions = {}
+        _ASYNC_SESSIONS[loop] = loop_sessions
+    session = loop_sessions.get(proxy)
+    if session is None:
+        session = AsyncSession(proxy=proxy, timeout=_DEFAULT_TIMEOUT)
+        loop_sessions[proxy] = session
+    return session
 
 class _OrderList:
     asc = 'asc'
@@ -1312,10 +1330,10 @@ class Api:
                 payload[item] = val
 
             url = f"https://kodik-api.com/{self._endpoint}"
-            data = _SESSION.post(url, data=payload, proxies={"http": self.proxy, "https": self.proxy} if self.proxy else None)
+            data = _SESSION.post(url, data=payload, proxies={"http": self.proxy, "https": self.proxy} if self.proxy else None, timeout=_DEFAULT_TIMEOUT)
         else:
             url = link
-            data = _SESSION.post(url, proxies={"http": self.proxy, "https": self.proxy} if self.proxy else None)
+            data = _SESSION.post(url, proxies={"http": self.proxy, "https": self.proxy} if self.proxy else None, timeout=_DEFAULT_TIMEOUT)
 
         try:
             data = data.json()
@@ -1361,15 +1379,16 @@ class Api:
         if parameters is None and link is None:
             raise ValueError('Хотя-бы один из параметров "parameters" или "link" должен быть указан для использования api_request')
         
+        session = _get_async_session(self.proxy)
         if parameters or self._endpoint == 'translations':
             payload = {"token": self.token}
             for item, val in parameters.items():
                 payload[item] = val
             url = f"https://kodik-api.com/{self._endpoint}"
-            data = await AsyncSession(proxy=self.proxy).post(url, data=payload)
+            data = await session.post(url, data=payload)
         else:
             url = link
-            data = await AsyncSession(proxy=self.proxy).post(url)
+            data = await session.post(url)
         
         try:
             data = data.json()
@@ -1492,6 +1511,18 @@ class Api:
             return Response(data)
         raise ValueError('Для использования этой функции параметр prev_page должен быть в результатах предыдущего запроса.')
     
+    @classmethod
+    async def close_async_sessions(cls) -> None:
+        """Закрывает все переиспользуемые асинхронные сессии в текущем event loop."""
+        if not async_available:
+            return
+        import asyncio
+        loop = asyncio.get_running_loop()
+        loop_sessions = _ASYNC_SESSIONS.pop(loop, None)
+        if loop_sessions:
+            for session in loop_sessions.values():
+                await session.close()
+
     def get_translations(self) -> dict:
         """
         Выполняет запрос к апи по эндпоинту translations.
