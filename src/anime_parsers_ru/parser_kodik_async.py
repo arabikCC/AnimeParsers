@@ -668,6 +668,30 @@ class KodikParserAsync:
         except Exception as ex:
             raise errors.ServiceError(f"Произошла ошибка при запросе. Ожидался ответ текстового вида, при попытке получения произошла непредвиденная ошибка: {ex}")
 
+    async def warmup_url_params(self, sample_url: str | None = None, sample_id: str = "53446", sample_id_type: str = "shikimori", force: bool = False) -> bool:
+        """
+        Прогревает глобальный кэш urlParams (и TLS keep-alive к player_domain),
+        чтобы первый запрос после старта сразу шёл за 1 RTT без лишнего последовательного GET.
+        """
+        if not force and KodikParser._get_cached_url_params(self) is not None:
+            return True
+        try:
+            if sample_url:
+                target_url = self.normalize_player_url(sample_url)
+                if target_url.startswith("//"):
+                    target_url = "https:" + target_url
+            else:
+                target_url = await self.get_embed_link(sample_id, sample_id_type)
+            html = await self._fetch_html(target_url)
+            KodikParser._check_promo_error(html, use_lxml=self.USE_LXML)
+            if "urlParams" not in html:
+                return False
+            params = KodikParser._extract_url_params(html)
+            KodikParser._cache_url_params(self, params)
+            return KodikParser._get_cached_url_params(self) is not None
+        except Exception:
+            return False
+
     async def _resolve_media_via_search(self, id: str, id_type: str, seria_num: int, translation_id: str) -> tuple[str, str, str] | None:
         if not self._search_fast_path_available:
             return None
@@ -675,8 +699,8 @@ class KodikParserAsync:
         if payload is None:
             return None
         ep_cache_key = f"{id}_{id_type}_{translation_id}"
-        results = self._cached_episodes.get(ep_cache_key) if self.use_cache else None
-        if results is None:
+        compact = self._cached_episodes.get(ep_cache_key) if self.use_cache else None
+        if compact is None:
             try:
                 search_data = await self.api_request("search", payload)
             except errors.TokenError:
@@ -684,12 +708,14 @@ class KodikParserAsync:
                 return None
             except (errors.NoResults, errors.ServiceError):
                 return None
-            results = search_data.get("results") or []
+            compact = KodikParser._build_compact_episode_map(search_data.get("results") or [])
+            if compact is None:
+                return None
             if self.use_cache:
-                self._cached_episodes[ep_cache_key] = results
-        return KodikParser._extract_media_from_search_results(results, seria_num)
+                self._cached_episodes[ep_cache_key] = compact
+        return KodikParser._lookup_media_in_compact_map(compact, seria_num)
 
-    async def _resolve_direct_media_link(self, video_type: str, video_id: str, video_hash: str, include_skip_segments: bool = False) -> tuple[str, int, dict]:
+    async def _resolve_direct_media_link(self, video_type: str, video_id: str, video_hash: str, include_skip_segments: bool = False, skip_segments_timeout: float = 2.0) -> tuple[str, int, dict]:
         direct_url = f"https://{self.player_domain}/{video_type}/{video_id}/{video_hash}/720p"
         urlParams = KodikParser._get_cached_url_params(self)
         used_cached_params = urlParams is not None
@@ -698,23 +724,71 @@ class KodikParserAsync:
 
         if include_skip_segments and urlParams is not None:
             # Параллельно забираем легкий HTML (/seria/, ~21КБ) ради skip_segments и POST /ftor за 1 RTT!
-            html_res, ftor_res = await asyncio.gather(
-                self._fetch_html(direct_url),
-                self._get_link_with_data(video_type, video_hash, video_id, urlParams, None),
-                return_exceptions=True,
-            )
-            if isinstance(html_res, Exception):
-                raise html_res
-            KodikParser._check_promo_error(html_res, use_lxml=self.USE_LXML)
-            skip_segments = self._get_skip_segments(html_res)
+            # HTML обрабатывается как best-effort: если POST /ftor уже отдал рабочую ссылку, сбой или
+            # подвисание /seria/ не роняет получение видео (ограничиваем ожидание skip_segments_timeout).
+            html_task = asyncio.create_task(self._fetch_html(direct_url))
+            ftor_task = asyncio.create_task(self._get_link_with_data(video_type, video_hash, video_id, urlParams, None))
+            html_res: str | Exception | None = None
+            ftor_res: tuple | Exception | None = None
+            try:
+                done, _ = await asyncio.wait((html_task, ftor_task), return_when=asyncio.FIRST_COMPLETED)
+                if ftor_task in done:
+                    try:
+                        ftor_res = ftor_task.result()
+                    except Exception as exc:
+                        ftor_res = exc
+                    if not isinstance(ftor_res, Exception):
+                        if not html_task.done():
+                            try:
+                                html_res = await asyncio.wait_for(asyncio.shield(html_task), timeout=skip_segments_timeout)
+                            except asyncio.TimeoutError:
+                                html_task.cancel()
+                                try:
+                                    await html_task
+                                except (asyncio.CancelledError, Exception):
+                                    pass
+                                html_res = None
+                            except Exception as exc:
+                                html_res = exc
+                        else:
+                            try:
+                                html_res = html_task.result()
+                            except Exception as exc:
+                                html_res = exc
+                    else:
+                        try:
+                            html_res = await html_task
+                        except Exception as exc:
+                            html_res = exc
+                else:
+                    try:
+                        html_res = html_task.result()
+                    except Exception as exc:
+                        html_res = exc
+                    try:
+                        ftor_res = await ftor_task
+                    except Exception as exc:
+                        ftor_res = exc
+            except BaseException:
+                for pending in (html_task, ftor_task):
+                    if not pending.done():
+                        pending.cancel()
+                await asyncio.gather(html_task, ftor_task, return_exceptions=True)
+                raise
+
             fresh_params = None
-            if "urlParams" in html_res:
-                try:
-                    fresh_params = KodikParser._extract_url_params(html_res)
-                    KodikParser._cache_url_params(self, fresh_params)
-                except Exception:
-                    pass
+            if isinstance(html_res, str):
+                skip_segments = self._get_skip_segments(html_res)
+                if "urlParams" in html_res:
+                    try:
+                        fresh_params = KodikParser._extract_url_params(html_res)
+                        KodikParser._cache_url_params(self, fresh_params)
+                    except Exception:
+                        pass
+
             if isinstance(ftor_res, Exception):
+                if isinstance(html_res, str):
+                    KodikParser._check_promo_error(html_res, use_lxml=self.USE_LXML)
                 if isinstance(ftor_res, errors.ServiceError) and fresh_params is not None:
                     m_script = _RE_PLAYER_SCRIPT.search(html_res)
                     script_url = m_script.group(1) if m_script else None
@@ -820,17 +894,17 @@ class KodikParserAsync:
         elif type(translation_id) != str:
             raise ValueError(f'Для translation_id ожидался тип str, получен "{type(translation_id)}"')
 
-        # Быстрый путь через /search?with_episodes=true (при include_skip_segments=False — 0 HTML;
-        # при include_skip_segments=True и прогретом urlParams — параллельный GET /seria/ + POST /ftor за 1 RTT!)
-        if not include_skip_segments or (self.use_cache and KodikParser._get_cached_url_params(self) is not None):
-            media = await self._resolve_media_via_search(id, id_type, seria_num, translation_id)
-            if media is not None:
-                return await self._resolve_direct_media_link(*media, include_skip_segments=include_skip_segments)
-
         # Если уже есть закэшированный embed HTML (например, после get_info) — используем его без лишнего get-player
         default_cache_key = f"{id}_{id_type}_True"
         cached_default_link = self._cached_link_to_info.get(default_cache_key) if self.use_cache else None
         has_cached_embed = bool(cached_default_link and cached_default_link in self._cached_iframe_html)
+
+        # Быстрый путь через /search?with_episodes=true (при include_skip_segments=False — 0 HTML;
+        # при include_skip_segments=True и прогретом urlParams — параллельный GET /seria/ + POST /ftor за 1 RTT!)
+        if not has_cached_embed and (not include_skip_segments or KodikParser._get_cached_url_params(self) is not None):
+            media = await self._resolve_media_via_search(id, id_type, seria_num, translation_id)
+            if media is not None:
+                return await self._resolve_direct_media_link(*media, include_skip_segments=include_skip_segments)
 
         # Прямой get-player?translationID=... экономит 1 HTTP-запрос (не скачиваем HTML дефолтной озвучки)
         if not has_cached_embed and translation_id != "0" and id_type != "kodik":
@@ -846,13 +920,9 @@ class KodikParserAsync:
                         data = await self._fetch_html(target_url)
                     else:
                         data = await self._fetch_html(direct_link)
-                        if 'value="0"' in data or "value='0'" in data:
-                            soup_ep0 = Soup(data, "lxml") if self.USE_LXML else Soup(data, "html.parser")
-                            series_box = soup_ep0.find("div", {"class": "serial-series-box"})
-                            series_select = series_box.find("select") if series_box is not None else None
-                            if series_select is not None and series_select.find("option", {"value": "0"}) is not None:
-                                sep = "&" if "?" in direct_link else "?"
-                                data = await self._fetch_html(f"{direct_link}{sep}min_age=16&first_url=false&season=1&episode=0")
+                        if KodikParser._has_serial_episode_zero(data):
+                            sep = "&" if "?" in direct_link else "?"
+                            data = await self._fetch_html(f"{direct_link}{sep}min_age=16&first_url=false&season=1&episode=0")
                 else:
                     data = await self._fetch_html(direct_link)
 
@@ -1076,30 +1146,9 @@ class KodikParserAsync:
             return char
 
     def _convert(self, string: str):
-        if self._crypt_step:
-            crypted_url = "".join([self._convert_char(i, self._crypt_step) for i in string])
-            padding = (4 - (len(crypted_url) % 4)) % 4
-            crypted_url += "=" * padding
-            try:
-                result = b64decode(crypted_url).decode("utf-8")
-                if "mp4:hls:manifest" in result:
-                    return result
-            except UnicodeDecodeError:
-                pass
-        
-        for rot in range(0, 26):
-            crypted_url = "".join([self._convert_char(i, rot) for i in string])
-            padding = (4 - (len(crypted_url) % 4)) % 4
-            crypted_url += "=" * padding
-            try:
-                result = b64decode(crypted_url).decode("utf-8")
-                if "mp4:hls:manifest" in result:
-                    self._crypt_step = rot
-                    return result
-            except UnicodeDecodeError:
-                continue
-        else:
-            raise errors.DecryptionFailure
+        result, rot = KodikParser._decrypt_link(string, self._crypt_step)
+        self._crypt_step = rot
+        return result
 
     async def _get_post_link(self, script_url: str, force_refresh: bool = False):
         if not force_refresh:

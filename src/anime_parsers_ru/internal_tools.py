@@ -11,6 +11,11 @@ import threading
 import time
 from collections import OrderedDict
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
 class TTLCache:
     """
     Простой LRU-кэш с ограничением по времени жизни (TTL) и максимальному размеру (maxsize).
@@ -71,24 +76,54 @@ class Response:
     Параметры:
     status, status_code, text, url
     """
-    def __init__(self, status, text, url) -> None:
+    def __init__(self, status, text: str | None = None, url: str = "", *, body: bytes | None = None, encoding: str | None = None) -> None:
         self.status = status
         self.status_code = status
-        self.text = text
+        self._text = text
+        self._body = body
+        self._encoding = encoding
         self.url = url
 
+    @property
+    def text(self) -> str:
+        if self._text is None:
+            if self._body is None:
+                self._text = ""
+            else:
+                try:
+                    self._text = self._body.decode(self._encoding or "utf-8", errors="replace")
+                except LookupError:
+                    self._text = self._body.decode("utf-8", errors="replace")
+        return self._text
+
+    @text.setter
+    def text(self, value: str) -> None:
+        self._text = value
+        self._body = None
+
     def json(self):
+        if _orjson is not None:
+            data = self._body if self._body is not None else self._text
+            if data is not None:
+                try:
+                    return _orjson.loads(data)
+                except _orjson.JSONDecodeError:
+                    return json.loads(data)
+        if self._body is not None:
+            return json.loads(self._body)
         return json.loads(self.text)
 
 class AsyncSession:
     """
     Класс-обертка для удобства использования асинхронных запросов
     """
-    def __init__(self, proxy=None, timeout: float = 15.0) -> None:
+    def __init__(self, proxy=None, timeout: float = 15.0, ttl_dns_cache: int = 300, keepalive_timeout: float = 60.0) -> None:
         if not CAN_WORK:
             raise ImportError("Невозможно получить доступ к библиотекам \"aiohttp\" и/или \"asyncio\". Проверьте правильность установки библиотеки.")
         self.proxy = proxy
         self.timeout = timeout
+        self.ttl_dns_cache = ttl_dns_cache
+        self.keepalive_timeout = keepalive_timeout
         self._session = None
         self._loop = None
 
@@ -101,10 +136,18 @@ class AsyncSession:
                     from aiohttp_socks import ProxyConnector
                 except ImportError:
                     raise ImportError("Для работы с proxy-серверами SOCKS требуется библиотека 'aiohttp_socks'. Установите ее с помощью 'pip install aiohttp_socks'")
-                connector = ProxyConnector.from_url(self.proxy)
+                connector = ProxyConnector.from_url(
+                    self.proxy,
+                    ttl_dns_cache=self.ttl_dns_cache,
+                    keepalive_timeout=self.keepalive_timeout,
+                )
                 self._session = aiohttp.ClientSession(connector=connector, timeout=client_timeout)
             else:
-                self._session = aiohttp.ClientSession(timeout=client_timeout)
+                connector = aiohttp.TCPConnector(
+                    ttl_dns_cache=self.ttl_dns_cache,
+                    keepalive_timeout=self.keepalive_timeout,
+                )
+                self._session = aiohttp.ClientSession(connector=connector, timeout=client_timeout)
             self._loop = running_loop
         return self._session
 
@@ -115,7 +158,12 @@ class AsyncSession:
             kwargs['proxy'] = self.proxy
             
         async with session.request(method=method, url=url, **kwargs) as response:
-            return Response(response.status, await response.text(), str(response.url))
+            return Response(
+                response.status,
+                url=str(response.url),
+                body=await response.read(),
+                encoding=response.charset,
+            )
 
     async def close(self):
         if self._session and not self._session.closed:
@@ -179,6 +227,10 @@ class KodikDomainManager:
         Поддерживает форматы //domain/, http://domain/ и https://domain/.
         """
         if not url or not isinstance(url, str):
+            return url
+
+        dom = self._player_domain
+        if url.startswith((f"https://{dom}/", f"http://{dom}/", f"//{dom}/")):
             return url
 
         for src, dst in self._replacements.items():

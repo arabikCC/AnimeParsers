@@ -27,6 +27,20 @@ _RE_PLAYER_SCRIPT = re.compile(r"<script[^>]+src=['\"]([^'\"]*/app\.[a-z]+\.[^'\
 _RE_DIRECT_MEDIA = re.compile(r"/(seria|video)/(\d+)/([a-fA-F0-9]+)")
 _RE_AJAX_ATOB = re.compile(r'url:\s*atob\(["\']([^"\']+)["\']\)')
 _RE_AJAX_STR = re.compile(r'url:\s*["\']([A-Za-z0-9+/=]+)["\']')
+_RE_SERIAL_SERIES_BOX = re.compile(r'<div[^>]*class=["\'][^"\']*serial-series-box[^"\']*["\'][^>]*>(.*?)</div>', re.S)
+_RE_OPTION_VALUE_0 = re.compile(r'<option[^>]*\bvalue=["\']0["\']')
+
+# Предрасчитанные таблицы Цезаря для быстрого C-level декодирования ссылок через str.translate
+_ALPHA_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_ALPHA_LOWER = "abcdefghijklmnopqrstuvwxyz"
+_ALPHA_BOTH = _ALPHA_UPPER + _ALPHA_LOWER
+_CIPHER_TABLES = tuple(
+    str.maketrans(
+        _ALPHA_BOTH,
+        _ALPHA_UPPER[rot:] + _ALPHA_UPPER[:rot] + _ALPHA_LOWER[rot:] + _ALPHA_LOWER[:rot],
+    )
+    for rot in range(26)
+)
 
 PROXY_LINK_WARNING = (
     'Получена прокси-ссылка (/s/m/). Kodik отдает такие ссылки для зарубежных IP, VPN и датацентров. '
@@ -43,6 +57,7 @@ class KodikParser:
     _URL_PARAMS_TTL = 21600  # 6 часов (подпись urlParams действует ~36 часов)
     _shared_post_links = TTLCache(maxsize=64, ttl=86400)
     _shared_url_params: dict[str, tuple[dict, float]] = {}
+    _shared_crypt_step: int | None = None
 
     def __init__(self, token: str|None = None, use_lxml: bool = False, validate_token: bool = True, proxy: str|None = None, use_cache: bool = False, cache_ttl: int = 3600, cache_maxsize: int = 100, timeout: float = 15.0) -> None:
         """
@@ -187,14 +202,14 @@ class KodikParser:
         return payload
 
     @staticmethod
-    def _extract_media_from_search_results(results: list[dict], seria_num: int) -> tuple[str, str, str] | None:
+    def _build_compact_episode_map(results: list[dict]) -> tuple[dict[str, tuple[str, str, str]], tuple[str, str, str] | None] | None:
         if not results:
             return None
         item = results[0]
         seasons = item.get("seasons")
         if not seasons:
             m = _RE_DIRECT_MEDIA.search(item.get("link", ""))
-            return (m.group(1), m.group(2), m.group(3)) if m else None
+            return ({}, (m.group(1), m.group(2), m.group(3))) if m else None
 
         # Выбираем основной сезон: '1', либо last_season (не '0'), либо первый ненулевой сезон
         season_data = None
@@ -215,12 +230,61 @@ class KodikParser:
         episodes = season_data.get("episodes") if isinstance(season_data, dict) else None
         if not isinstance(episodes, dict):
             return None
-        ep_entry = episodes.get(str(seria_num))
-        if ep_entry is None:
+        ep_map: dict[str, tuple[str, str, str]] = {}
+        for ep_key, ep_entry in episodes.items():
+            ep_link = ep_entry.get("link", "") if isinstance(ep_entry, dict) else str(ep_entry)
+            m = _RE_DIRECT_MEDIA.search(ep_link)
+            if m:
+                ep_map[str(ep_key)] = (m.group(1), m.group(2), m.group(3))
+        return (ep_map, None)
+
+    @staticmethod
+    def _extract_media_from_search_results(results: list[dict], seria_num: int) -> tuple[str, str, str] | None:
+        compact = KodikParser._build_compact_episode_map(results)
+        if compact is None:
             return None
-        ep_link = ep_entry.get("link", "") if isinstance(ep_entry, dict) else str(ep_entry)
-        m = _RE_DIRECT_MEDIA.search(ep_link)
-        return (m.group(1), m.group(2), m.group(3)) if m else None
+        ep_map, fallback = compact
+        return fallback if fallback is not None else ep_map.get(str(seria_num))
+
+    @staticmethod
+    def _lookup_media_in_compact_map(compact: tuple[dict[str, tuple[str, str, str]], tuple[str, str, str] | None] | None, seria_num: int) -> tuple[str, str, str] | None:
+        if compact is None:
+            return None
+        ep_map, fallback = compact
+        return fallback if fallback is not None else ep_map.get(str(seria_num))
+
+    @staticmethod
+    def _has_serial_episode_zero(html: str) -> bool:
+        if 'value="0"' not in html and "value='0'" not in html:
+            return False
+        m_box = _RE_SERIAL_SERIES_BOX.search(html)
+        if m_box:
+            return bool(_RE_OPTION_VALUE_0.search(m_box.group(1)))
+        return False
+
+    @staticmethod
+    def _decrypt_link(string: str, preferred_step: int | None = None) -> tuple[str, int]:
+        candidates: list[int] = []
+        for step in (preferred_step, KodikParser._shared_crypt_step):
+            if step is not None and 0 <= step < 26 and step not in candidates:
+                candidates.append(step)
+        for rot in range(26):
+            if rot not in candidates:
+                candidates.append(rot)
+
+        for rot in candidates:
+            crypted_url = string.translate(_CIPHER_TABLES[rot])
+            padding = (-len(crypted_url)) % 4
+            if padding:
+                crypted_url += "=" * padding
+            try:
+                result = b64decode(crypted_url).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if "mp4:hls:manifest" in result:
+                KodikParser._shared_crypt_step = rot
+                return result, rot
+        raise errors.DecryptionFailure
 
     def api_request(self, endpoint: str, filters: dict = {}, parameters: dict = {}) -> dict:
         """
@@ -914,8 +978,8 @@ class KodikParser:
         if payload is None:
             return None
         ep_cache_key = f"{id}_{id_type}_{translation_id}"
-        results = self._cached_episodes.get(ep_cache_key) if self.use_cache else None
-        if results is None:
+        compact = self._cached_episodes.get(ep_cache_key) if self.use_cache else None
+        if compact is None:
             try:
                 search_data = self.api_request("search", payload)
             except errors.TokenError:
@@ -923,22 +987,28 @@ class KodikParser:
                 return None
             except (errors.NoResults, errors.ServiceError):
                 return None
-            results = search_data.get("results") or []
+            compact = self._build_compact_episode_map(search_data.get("results") or [])
+            if compact is None:
+                return None
             if self.use_cache:
-                self._cached_episodes[ep_cache_key] = results
-        return self._extract_media_from_search_results(results, seria_num)
+                self._cached_episodes[ep_cache_key] = compact
+        return self._lookup_media_in_compact_map(compact, seria_num)
 
-    def _resolve_direct_media_link(self, video_type: str, video_id: str, video_hash: str) -> tuple[str, int, dict]:
+    def _resolve_direct_media_link(self, video_type: str, video_id: str, video_hash: str, include_skip_segments: bool = False) -> tuple[str, int, dict]:
         urlParams = self._get_cached_url_params()
         used_cached_params = urlParams is not None
         script_url = None
-        if urlParams is None:
+        skip_segments: list[list[int]] = []
+        if include_skip_segments or urlParams is None:
             ep_html = self._fetch_html(f"https://{self.player_domain}/{video_type}/{video_id}/{video_hash}/720p")
             self._check_promo_error(ep_html, use_lxml=self.USE_LXML)
             urlParams = self._extract_url_params(ep_html)
             self._cache_url_params(urlParams)
             m_script = _RE_PLAYER_SCRIPT.search(ep_html)
             script_url = m_script.group(1) if m_script else None
+            if include_skip_segments:
+                skip_segments = self._get_skip_segments(ep_html)
+            used_cached_params = False
 
         try:
             link_data, max_quality, tiles_config = self._get_link_with_data(video_type, video_hash, video_id, urlParams, script_url)
@@ -957,7 +1027,7 @@ class KodikParser:
 
         download_url = str(link_data).replace("https:", "")
         download_url = download_url[: download_url.rfind("/") + 1]
-        tiles_config["skip_segments"] = []
+        tiles_config["skip_segments"] = skip_segments
         return download_url, max_quality, tiles_config
 
     def get_link_from_url(self, url: str, include_skip_segments: bool = False) -> tuple[str, int, dict]:
@@ -1030,16 +1100,16 @@ class KodikParser:
                 f'Для translation_id ожидался тип str, получен "{type(translation_id)}"'
             )
 
-        # Быстрый путь без HTML плеера, если skip_segments не требуются
-        if not include_skip_segments:
-            media = self._resolve_media_via_search(id, id_type, seria_num, translation_id)
-            if media is not None:
-                return self._resolve_direct_media_link(*media)
-
         # Если уже есть закэшированный embed HTML (например, после get_info) — используем его без лишнего get-player
         default_cache_key = f"{id}_{id_type}_True"
         cached_default_link = self._cached_link_to_info.get(default_cache_key) if self.use_cache else None
         has_cached_embed = bool(cached_default_link and cached_default_link in self._cached_iframe_html)
+
+        # Быстрый путь через /search?with_episodes=true (экономит get-player и 3x более тяжелый /serial/)
+        if not has_cached_embed and (not include_skip_segments or self._get_cached_url_params() is not None):
+            media = self._resolve_media_via_search(id, id_type, seria_num, translation_id)
+            if media is not None:
+                return self._resolve_direct_media_link(*media, include_skip_segments=include_skip_segments)
 
         # Прямой get-player?translationID=... экономит 1 HTTP-запрос (не скачиваем HTML дефолтной озвучки)
         if not has_cached_embed and translation_id != "0" and id_type != "kodik":
@@ -1055,13 +1125,9 @@ class KodikParser:
                         data = self._fetch_html(target_url)
                     else:
                         data = self._fetch_html(direct_link)
-                        if 'value="0"' in data or "value='0'" in data:
-                            soup_ep0 = Soup(data, "lxml") if self.USE_LXML else Soup(data, "html.parser")
-                            series_box = soup_ep0.find("div", {"class": "serial-series-box"})
-                            series_select = series_box.find("select") if series_box is not None else None
-                            if series_select is not None and series_select.find("option", {"value": "0"}) is not None:
-                                sep = "&" if "?" in direct_link else "?"
-                                data = self._fetch_html(f"{direct_link}{sep}min_age=16&first_url=false&season=1&episode=0")
+                        if self._has_serial_episode_zero(data):
+                            sep = "&" if "?" in direct_link else "?"
+                            data = self._fetch_html(f"{direct_link}{sep}min_age=16&first_url=false&season=1&episode=0")
                 else:
                     data = self._fetch_html(direct_link)
 
@@ -1331,32 +1397,9 @@ class KodikParser:
             return char
 
     def _convert(self, string: str):
-        # Декодирование строки со ссылкой
-
-        if self._crypt_step:
-            crypted_url = "".join([self._convert_char(i, self._crypt_step) for i in string])
-            padding = (4 - (len(crypted_url) % 4)) % 4
-            crypted_url += "=" * padding
-            try:
-                result = b64decode(crypted_url).decode("utf-8")
-                if "mp4:hls:manifest" in result:
-                    return result
-            except UnicodeDecodeError:
-                pass
-        
-        for rot in range(0, 26):
-            crypted_url = "".join([self._convert_char(i, rot) for i in string])
-            padding = (4 - (len(crypted_url) % 4)) % 4
-            crypted_url += "=" * padding
-            try:
-                result = b64decode(crypted_url).decode("utf-8")
-                if "mp4:hls:manifest" in result:
-                    self._crypt_step = rot
-                    return result
-            except UnicodeDecodeError:
-                continue
-        else:
-            raise errors.DecryptionFailure
+        result, rot = KodikParser._decrypt_link(string, self._crypt_step)
+        self._crypt_step = rot
+        return result
 
     def _get_post_link(self, script_url: str, force_refresh: bool = False):
         if not force_refresh:
